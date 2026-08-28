@@ -192,3 +192,19 @@ def clear_history():
     cur.execute("DELETE FROM history")
     conn.commit()
     conn.close()
+
+def get_app_by_id(app_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM applications WHERE id = ?", (app_id,))
+    row = cur.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def get_all_settings():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT key, value FROM settings")
+    rows = cur.fetchall()
+    conn.close()
+    return {row['key']: row['value'] for row in rows}
