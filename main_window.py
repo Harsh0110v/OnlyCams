@@ -254,3 +254,276 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_layout)
 
         return page
+
+    def switch_page(self, index):
+        self.content_stack.setCurrentIndex(index)
+
+    def start_camera(self):
+        if self.camera_running:
+            return
+        cam_index = int(db.get_setting("camera_index") or 0)
+        self.worker_thread = QThread()
+        self.worker = CameraWorker(camera_index=cam_index)
+        self.worker.moveToThread(self.worker_thread)
+
+        self.worker_thread.started.connect(self.worker.start)
+        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
+        self.worker.frame_ready.connect(self.update_preview)
+        self.worker.gesture_updated.connect(self.update_gesture_info)
+        self.worker.action_executed.connect(self.on_action_executed)
+        self.worker.status_message.connect(self.status_bar.showMessage)
+        self.worker.fps_updated.connect(self.update_fps)
+
+
+        self.worker_thread.start()
+        self.camera_running = True
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.status_label.setText("● Active")
+        self.status_label.setStyleSheet("color: green; font-weight: bold; font-size: 14px;")
+        self.cam_status_label.setText("Camera: Connected")
+        self.status_bar.showMessage("Gesture control started")
+
+
+        self.preview_label.setText("")
+
+    def stop_camera(self):
+        if not self.camera_running or not self.worker:
+            return
+        self.worker.stop()
+        self.worker_thread.quit()
+        self.worker_thread.wait()
+        self.worker = None
+        self.worker_thread = None
+        self.camera_running = False
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText("● Inactive")
+        self.status_label.setStyleSheet("color: gray; font-weight: bold; font-size: 14px;")
+        self.cam_status_label.setText("Camera: Stopped")
+        self.preview_label.setText("Camera not started")
+        self.preview_label.setPixmap(QPixmap())
+        self.status_bar.showMessage("Gesture control stopped")
+        self.fps_label.setText("FPS: 0")
+
+    def closeEvent(self, event):
+        """Ensure camera is stopped when window closes."""
+        if self.camera_running:
+            self.stop_camera()
+        event.accept()
+
+    def update_preview(self, frame):
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        bytes_per_line = ch * w
+        qt_img = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qt_img)
+        label_size = self.preview_label.size()
+        scaled = pixmap.scaled(label_size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.preview_label.setPixmap(scaled)
+
+    def update_gesture_info(self, gesture, confidence):
+        self.gesture_label.setText(f"Current Gesture: {gesture}")
+        self.confidence_label.setText(f"Confidence: {confidence*100:.1f}%")
+
+    def update_fps(self, fps):
+        self.fps_label.setText(f"FPS: {fps:.1f}")
+
+    def on_action_executed(self, action_desc, status):
+        self.action_label.setText(f"Last Action: {action_desc} ({status})")
+        self.refresh_recent_actions()
+
+    def refresh_recent_actions(self):
+        history = db.get_recent_history(limit=10)
+        self.recent_list.setRowCount(len(history))
+        for i, row in enumerate(history):
+            self.recent_list.setItem(i, 0, QTableWidgetItem(row['timestamp']))
+            self.recent_list.setItem(i, 1, QTableWidgetItem(row['gesture']))
+            self.recent_list.setItem(i, 2, QTableWidgetItem(row['action']))
+
+    def refresh_mapping_table(self):
+        mappings = db.get_all_mappings()
+        self.mapping_table.setRowCount(len(mappings))
+        for i, m in enumerate(mappings):
+            self.mapping_table.setItem(i, 0, QTableWidgetItem(m['gesture']))
+            self.mapping_table.setItem(i, 1, QTableWidgetItem(m['action_type']))
+            self.mapping_table.setItem(i, 2, QTableWidgetItem(m['action_value'] or ''))
+            chk = QCheckBox()
+            chk.setChecked(bool(m['enabled']))
+            self.mapping_table.setCellWidget(i, 3, chk)
+            cooldown_item = QTableWidgetItem(str(m['cooldown']))
+            self.mapping_table.setItem(i, 4, cooldown_item)
+
+    def save_mapping_changes(self):
+        for i in range(self.mapping_table.rowCount()):
+            gesture_item = self.mapping_table.item(i, 0)
+            if not gesture_item:
+                continue
+            gesture = gesture_item.text()
+            action_type = self.mapping_table.item(i, 1).text()
+            action_value = self.mapping_table.item(i, 2).text()
+            enabled = self.mapping_table.cellWidget(i, 3).isChecked()
+            cooldown = int(self.mapping_table.item(i, 4).text())
+            db.update_mapping(gesture, action_type, action_value, enabled, cooldown)
+        QMessageBox.information(self, "Success", "Mappings updated successfully.")
+        self.refresh_mapping_table()
+
+    def refresh_apps_table(self):
+        apps = db.get_all_apps()
+        self.apps_table.setRowCount(len(apps))
+        for i, app in enumerate(apps):
+            self.apps_table.setItem(i, 0, QTableWidgetItem(str(app['id'])))
+            self.apps_table.setItem(i, 1, QTableWidgetItem(app['name']))
+            self.apps_table.setItem(i, 2, QTableWidgetItem(app['path']))
+            self.apps_table.setItem(i, 3, QTableWidgetItem(app['gesture'] or ''))
+            chk = QCheckBox()
+            chk.setChecked(bool(app['enabled']))
+            self.apps_table.setCellWidget(i, 4, chk)
+
+    def add_app(self):
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add Application")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        name_edit = QLineEdit()
+        path_edit = QLineEdit()
+        path_edit.setReadOnly(True)
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(lambda: self._browse_exe(path_edit))
+        path_layout = QHBoxLayout()
+        path_layout.addWidget(path_edit)
+        path_layout.addWidget(browse_btn)
+        gesture_combo = QComboBox()
+        mappings = db.get_all_mappings()
+        for m in mappings:
+            gesture_combo.addItem(m['gesture'])
+        form.addRow("Name:", name_edit)
+        form.addRow("Executable Path:", path_layout)
+        form.addRow("Assign Gesture:", gesture_combo)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            name = name_edit.text().strip()
+            path = path_edit.text().strip()
+            gesture = gesture_combo.currentText()
+            if not name or not path:
+                QMessageBox.warning(self, "Error", "Please fill all fields.")
+                return
+            if not os.path.exists(path):
+                QMessageBox.warning(self, "Error", "Executable not found.")
+                return
+            db.add_app(name, path, gesture)
+            self.refresh_apps_table()
+            self.status_bar.showMessage(f"Application '{name}' added.")
+
+    def _browse_exe(self, line_edit):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Select Executable", "", "Executable files (*.exe);;All files (*)")
+        if file_path:
+            line_edit.setText(file_path)
+
+    def edit_app(self):
+        selected = self.apps_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "Error", "Please select an application to edit.")
+            return
+        app_id = int(self.apps_table.item(selected, 0).text())
+        app_data = db.get_app_by_id(app_id)
+        if not app_data:
+            return
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit Application")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        name_edit = QLineEdit(app_data['name'])
+        path_edit = QLineEdit(app_data['path'])
+        path_edit.setReadOnly(True)
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(lambda: self._browse_exe(path_edit))
+        path_layout = QHBoxLayout()
+        path_layout.addWidget(path_edit)
+        path_layout.addWidget(browse_btn)
+        gesture_combo = QComboBox()
+        mappings = db.get_all_mappings()
+        for m in mappings:
+            gesture_combo.addItem(m['gesture'])
+        gesture_combo.setCurrentText(app_data['gesture'] or '')
+        form.addRow("Name:", name_edit)
+        form.addRow("Executable Path:", path_layout)
+        form.addRow("Assign Gesture:", gesture_combo)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            name = name_edit.text().strip()
+            path = path_edit.text().strip()
+            gesture = gesture_combo.currentText()
+            if not name or not path:
+                QMessageBox.warning(self, "Error", "Please fill all fields.")
+                return
+            if not os.path.exists(path):
+                QMessageBox.warning(self, "Error", "Executable not found.")
+                return
+            db.update_app(app_id, name, path, gesture)
+            self.refresh_apps_table()
+            self.status_bar.showMessage(f"Application '{name}' updated.")
+
+    def delete_app(self):
+        selected = self.apps_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "Error", "Please select an application to delete.")
+            return
+        app_id = int(self.apps_table.item(selected, 0).text())
+        reply = QMessageBox.question(self, "Confirm Delete", "Are you sure you want to delete this application?",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            db.delete_app(app_id)
+            self.refresh_apps_table()
+            self.status_bar.showMessage("Application deleted.")
+
+    def load_settings_to_ui(self):
+        settings = db.get_all_settings()
+        self.cam_index_spin.setValue(int(db.get_setting("camera_index") or 0))
+        self.conf_thresh_spin.setValue(float(db.get_setting("confidence_threshold") or 0.7))
+        self.cursor_sens_spin.setValue(float(db.get_setting("cursor_sensitivity") or 1.0))
+        self.volume_step_spin.setValue(int(db.get_setting("volume_step") or 5))
+        folder = db.get_setting("screenshot_folder") or "~/Pictures/GestureScreenshots"
+        self.screenshot_folder_edit.setText(os.path.expanduser(folder))
+
+    def save_settings(self):
+        db.set_setting("camera_index", str(self.cam_index_spin.value()))
+        db.set_setting("confidence_threshold", str(self.conf_thresh_spin.value()))
+        db.set_setting("cursor_sensitivity", str(self.cursor_sens_spin.value()))
+        db.set_setting("volume_step", str(self.volume_step_spin.value()))
+        db.set_setting("screenshot_folder", self.screenshot_folder_edit.text())
+        QMessageBox.information(self, "Settings Saved", "Settings updated successfully.")
+        self.status_bar.showMessage("Settings saved.")
+
+    def browse_screenshot_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Screenshot Folder")
+        if folder:
+            self.screenshot_folder_edit.setText(folder)
+
+    def refresh_history_table(self):
+        history = db.get_recent_history(limit=100)
+        self.history_table.setRowCount(len(history))
+        for i, row in enumerate(history):
+            self.history_table.setItem(i, 0, QTableWidgetItem(str(row['id'])))
+            self.history_table.setItem(i, 1, QTableWidgetItem(row['timestamp']))
+            self.history_table.setItem(i, 2, QTableWidgetItem(row['gesture']))
+            self.history_table.setItem(i, 3, QTableWidgetItem(row['action']))
+
+    def clear_history(self):
+        reply = QMessageBox.question(self, "Clear History", "Delete all history entries?",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            db.clear_history()
+            self.refresh_history_table()
+            self.refresh_recent_actions()
+            self.status_bar.showMessage("History cleared.")
