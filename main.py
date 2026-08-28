@@ -15,6 +15,7 @@ def setup_logging():
             logging.StreamHandler()
         ]
     )
+
 def main():
     setup_logging()
     init_db()
