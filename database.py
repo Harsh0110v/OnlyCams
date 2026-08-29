@@ -1,210 +1,239 @@
+
+from __future__ import annotations
+
+import logging
 import sqlite3
 import os
-from constants import DEFAULT_MAPPINGS, DEFAULT_SETTINGS
-import logging
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Iterable
+
+from constants import DEFAULT_GESTURE_ACTION_MAP, DEFAULT_SETTINGS, Gesture, ActionType
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.getenv('APPDATA', os.path.expanduser('~')), 'GestureControl', 'gesture.db')
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gesture_control.db")
 
-def get_connection():
-    """Return a connection to the database, creating tables if needed."""
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+
+@contextmanager
+def _connect():
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-def init_db():
-    """Create tables and insert default data if empty."""
-    conn = get_connection()
-    cur = conn.cursor()
 
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS mappings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            gesture TEXT UNIQUE,
-            action_type TEXT,
-            action_value TEXT,
-            enabled INTEGER DEFAULT 1,
-            cooldown INTEGER DEFAULT 1000
-        )
-    ''')
-
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS applications (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            path TEXT,
-            gesture TEXT,
-            enabled INTEGER DEFAULT 1
-        )
-    ''')
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    ''')
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT,
-            gesture TEXT,
-            action TEXT,
-            success INTEGER
-        )
-    ''')
-    cur.execute("SELECT COUNT(*) FROM mappings")
-    if cur.fetchone()[0] == 0:
-        for gesture, (act_type, act_val, cooldown) in DEFAULT_MAPPINGS.items():
-            cur.execute(
-                "INSERT INTO mappings (gesture, action_type, action_value, cooldown) VALUES (?,?,?,?)",
-                (gesture, act_type, act_val, cooldown)
+def init_db() -> None:
+    """Create tables if they do not exist yet and seed defaults."""
+    try:
+        with _connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gesture_mappings (
+                    gesture TEXT PRIMARY KEY,
+                    action TEXT NOT NULL,
+                    custom_app_path TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    gesture TEXT NOT NULL,
+                    action TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS custom_apps (
+                    name TEXT PRIMARY KEY,
+                    path TEXT NOT NULL
+                )
+                """
             )
 
-    cur.execute("SELECT COUNT(*) FROM settings")
-    if cur.fetchone()[0] == 0:
-        for key, val in DEFAULT_SETTINGS.items():
-            cur.execute("INSERT INTO settings (key, value) VALUES (?,?)", (key, val))
+            # Seed default gesture -> action mappings, per-gesture (so
+            # upgrades that add a new gesture, like THREE_FINGERS, get a
+            # row seeded into existing databases too, not just fresh ones).
+            cur = conn.execute("SELECT gesture FROM gesture_mappings")
+            existing_gestures = {row["gesture"] for row in cur.fetchall()}
+            all_gesture_values = [g.value for g in Gesture if g != Gesture.NONE]
+            missing_gestures = [
+                (g, DEFAULT_GESTURE_ACTION_MAP.get(g, ActionType.NONE.value))
+                for g in all_gesture_values
+                if g not in existing_gestures
+            ]
+            if missing_gestures:
+                conn.executemany(
+                    "INSERT INTO gesture_mappings (gesture, action, custom_app_path) VALUES (?, ?, NULL)",
+                    missing_gestures,
+                )
 
-    conn.commit()
-    conn.close()
-    logger.info("Database initialized at %s", DB_PATH)
+            # Seed default settings only if missing (per-key, so upgrades
+            # that add new settings don't clobber user changes).
+            cur = conn.execute("SELECT key FROM settings")
+            existing = {row["key"] for row in cur.fetchall()}
+            missing = [(k, v) for k, v in DEFAULT_SETTINGS.items() if k not in existing]
+            if missing:
+                conn.executemany(
+                    "INSERT INTO settings (key, value) VALUES (?, ?)", missing
+                )
+    except sqlite3.Error:
+        logger.exception("Failed to initialize database")
+        raise
 
 
-def get_mapping(gesture):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM mappings WHERE gesture = ?", (gesture,))
-    row = cur.fetchone()
-    conn.close()
-    return dict(row) if row else None
+def get_all_mappings() -> dict:
+    """Returns {gesture_name: {"action": str, "custom_app_path": str|None}}"""
+    try:
+        with _connect() as conn:
+            rows = conn.execute("SELECT gesture, action, custom_app_path FROM gesture_mappings").fetchall()
+            return {r["gesture"]: {"action": r["action"], "custom_app_path": r["custom_app_path"]} for r in rows}
+    except sqlite3.Error:
+        logger.exception("Failed to read gesture mappings")
+        return dict(DEFAULT_GESTURE_ACTION_MAP)
 
-def get_all_mappings():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM mappings ORDER BY id")
-    rows = cur.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
 
-def update_mapping(gesture, action_type=None, action_value=None, enabled=None, cooldown=None):
-    conn = get_connection()
-    cur = conn.cursor()
-    updates = []
-    params = []
-    if action_type is not None:
-        updates.append("action_type = ?"); params.append(action_type)
-    if action_value is not None:
-        updates.append("action_value = ?"); params.append(action_value)
-    if enabled is not None:
-        updates.append("enabled = ?"); params.append(1 if enabled else 0)
-    if cooldown is not None:
-        updates.append("cooldown = ?"); params.append(cooldown)
-    params.append(gesture)
-    cur.execute(f"UPDATE mappings SET {', '.join(updates)} WHERE gesture = ?", params)
-    conn.commit()
-    conn.close()
+def set_mapping(gesture: str, action: str, custom_app_path: str | None = None) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gesture_mappings (gesture, action, custom_app_path)
+                VALUES (?, ?, ?)
+                ON CONFLICT(gesture) DO UPDATE SET action=excluded.action,
+                    custom_app_path=excluded.custom_app_path
+                """,
+                (gesture, action, custom_app_path),
+            )
+    except sqlite3.Error:
+        logger.exception("Failed to set mapping for %s", gesture)
 
-def get_app_by_gesture(gesture):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM applications WHERE gesture = ? AND enabled = 1", (gesture,))
-    row = cur.fetchone()
-    conn.close()
-    return dict(row) if row else None
+def get_all_settings() -> dict:
+    try:
+        with _connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            merged = dict(DEFAULT_SETTINGS)
+            merged.update({r["key"]: r["value"] for r in rows})
+            return merged
+    except sqlite3.Error:
+        logger.exception("Failed to read settings")
+        return dict(DEFAULT_SETTINGS)
 
-def get_all_apps():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM applications ORDER BY id")
-    rows = cur.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
 
-def add_app(name, path, gesture):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("INSERT INTO applications (name, path, gesture) VALUES (?,?,?)", (name, path, gesture))
-    conn.commit()
-    conn.close()
+def get_setting(key: str, default: str | None = None) -> str | None:
+    try:
+        with _connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                return row["value"]
+    except sqlite3.Error:
+        logger.exception("Failed to read setting %s", key)
+    return default if default is not None else DEFAULT_SETTINGS.get(key)
 
-def update_app(app_id, name=None, path=None, gesture=None, enabled=None):
-    conn = get_connection()
-    cur = conn.cursor()
-    updates = []; params = []
-    if name is not None:
-        updates.append("name = ?"); params.append(name)
-    if path is not None:
-        updates.append("path = ?"); params.append(path)
-    if gesture is not None:
-        updates.append("gesture = ?"); params.append(gesture)
-    if enabled is not None:
-        updates.append("enabled = ?"); params.append(1 if enabled else 0)
-    params.append(app_id)
-    cur.execute(f"UPDATE applications SET {', '.join(updates)} WHERE id = ?", params)
-    conn.commit()
-    conn.close()
 
-def delete_app(app_id):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM applications WHERE id = ?", (app_id,))
-    conn.commit()
-    conn.close()
+def set_setting(key: str, value: str) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, str(value)),
+            )
+    except sqlite3.Error:
+        logger.exception("Failed to write setting %s", key)
 
-def get_setting(key):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    row = cur.fetchone()
-    conn.close()
-    return row[0] if row else None
 
-def set_setting(key, value):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", (key, value))
-    conn.commit()
-    conn.close()
+def set_settings_bulk(items: dict) -> None:
+    try:
+        with _connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                [(k, str(v)) for k, v in items.items()],
+            )
+    except sqlite3.Error:
+        logger.exception("Failed to bulk-write settings")
 
-def add_history(gesture, action, success=1):
-    from datetime import datetime
-    conn = get_connection()
-    cur = conn.cursor()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("INSERT INTO history (timestamp, gesture, action, success) VALUES (?,?,?,?)",
-                (ts, gesture, action, success))
-    conn.commit()
-    conn.close()
+def get_custom_apps() -> dict:
+    try:
+        with _connect() as conn:
+            rows = conn.execute("SELECT name, path FROM custom_apps").fetchall()
+            return {r["name"]: r["path"] for r in rows}
+    except sqlite3.Error:
+        logger.exception("Failed to read custom apps")
+        return {}
 
-def get_recent_history(limit=50):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM history ORDER BY timestamp DESC LIMIT ?", (limit,))
-    rows = cur.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
 
-def clear_history():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM history")
-    conn.commit()
-    conn.close()
+def set_custom_app(name: str, path: str) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO custom_apps (name, path) VALUES (?, ?)
+                ON CONFLICT(name) DO UPDATE SET path=excluded.path
+                """,
+                (name, path),
+            )
+    except sqlite3.Error:
+        logger.exception("Failed to write custom app %s", name)
 
-def get_app_by_id(app_id):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM applications WHERE id = ?", (app_id,))
-    row = cur.fetchone()
-    conn.close()
-    return dict(row) if row else None
 
-def get_all_settings():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT key, value FROM settings")
-    rows = cur.fetchall()
-    conn.close()
-    return {row['key']: row['value'] for row in rows}
+def delete_custom_app(name: str) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute("DELETE FROM custom_apps WHERE name = ?", (name,))
+    except sqlite3.Error:
+        logger.exception("Failed to delete custom app %s", name)
+
+def add_history(gesture: str, action: str) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute(
+                "INSERT INTO history (timestamp, gesture, action) VALUES (?, ?, ?)",
+                (datetime.now().isoformat(timespec="seconds"), gesture, action),
+            )
+    except sqlite3.Error:
+        logger.exception("Failed to write history entry")
+
+
+def get_history(limit: int = 200) -> list:
+    try:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT timestamp, gesture, action FROM history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+    except sqlite3.Error:
+        logger.exception("Failed to read history")
+        return []
+
+
+def clear_history() -> None:
+    try:
+        with _connect() as conn:
+            conn.execute("DELETE FROM history")
+    except sqlite3.Error:
+        logger.exception("Failed to clear history")
