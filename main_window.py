@@ -1,529 +1,541 @@
-import sys
-import os
-import logging
-from datetime import datetime
+from __future__ import annotations
 
-from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QTableWidget, QTableWidgetItem, QCheckBox,
-    QComboBox, QLineEdit, QFileDialog, QMessageBox,
-    QStackedWidget, QListWidget, QListWidgetItem, QFormLayout,
-    QSpinBox, QDoubleSpinBox, QGroupBox, QHeaderView,
-    QApplication, QSizePolicy
-)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QPixmap, QImage, QFont, QColor
+import logging
 
 import cv2
 import numpy as np
-import database as db
+from PyQt6.QtCore import Qt, QThread, pyqtSlot
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtWidgets import (
+    QWidget,
+    QMainWindow,
+    QTabWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QFormLayout,
+    QLabel,
+    QPushButton,
+    QComboBox,
+    QLineEdit,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QDoubleSpinBox,
+    QSpinBox,
+    QCheckBox,
+    QFileDialog,
+    QMessageBox,
+    QStatusBar,
+    QGroupBox,
+)
+
+import database
+from constants import ACTION_LABELS, ActionType, Gesture
 from worker import CameraWorker
 
 logger = logging.getLogger(__name__)
 
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Gesture Control Desktop")
-        self.setMinimumSize(1000, 700)
+        self.setWindowTitle("Gesture Control")
+        self.resize(1000, 700)
 
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QHBoxLayout(central_widget)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        self._thread: QThread | None = None
+        self._worker: CameraWorker | None = None
+        self._running = False
 
-        self.sidebar = QListWidget()
-        self.sidebar.setMaximumWidth(200)
-        self.sidebar.setFont(QFont("Segoe UI", 12))
-        self.sidebar.addItem("📊 Dashboard")
-        self.sidebar.addItem("🔄 Gesture Mapping")
-        self.sidebar.addItem("📁 Applications")
-        self.sidebar.addItem("⚙️ Settings")
-        self.sidebar.addItem("📜 History")
-        self.sidebar.currentRowChanged.connect(self.switch_page)
-        main_layout.addWidget(self.sidebar)
-        self.content_stack = QStackedWidget()
-        main_layout.addWidget(self.content_stack)
+        try:
+            database.init_db()
+        except Exception:
+            logger.exception("Database initialization failed")
+            QMessageBox.critical(self, "Database Error",
+                                  "Could not initialize the local database. "
+                                  "The app will continue but settings/history may not persist.")
 
-        self.dashboard_page = self.create_dashboard_page()
-        self.mapping_page = self.create_mapping_page()
-        self.apps_page = self.create_apps_page()
-        self.settings_page = self.create_settings_page()
-        self.history_page = self.create_history_page()
+        self._status_bar = QStatusBar()
+        self.setStatusBar(self._status_bar)
 
-        self.content_stack.addWidget(self.dashboard_page)
-        self.content_stack.addWidget(self.mapping_page)
-        self.content_stack.addWidget(self.apps_page)
-        self.content_stack.addWidget(self.settings_page)
-        self.content_stack.addWidget(self.history_page)
+        tabs = QTabWidget()
+        self.setCentralWidget(tabs)
 
+        self._dashboard_tab = self._build_dashboard_tab()
+        self._mapping_tab = self._build_mapping_tab()
+        self._apps_tab = self._build_apps_tab()
+        self._settings_tab = self._build_settings_tab()
+        self._history_tab = self._build_history_tab()
 
-        self.worker = None
-        self.worker_thread = None
-        self.camera_running = False
+        tabs.addTab(self._dashboard_tab, "Dashboard")
+        tabs.addTab(self._mapping_tab, "Gesture Mapping")
+        tabs.addTab(self._apps_tab, "Applications")
+        tabs.addTab(self._settings_tab, "Settings")
+        tabs.addTab(self._history_tab, "History")
 
-        self.refresh_mapping_table()
-        self.refresh_apps_table()
-        self.refresh_history_table()
-        self.load_settings_to_ui()
+        self._refresh_mapping_table()
+        self._refresh_apps_table()
+        self._load_three_finger_field()
+        self._load_settings_into_form()
+        self._refresh_history_table()
 
-        self.status_bar = self.statusBar()
-        self.status_bar.showMessage("Ready")
+    def _build_dashboard_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
 
-        self.history_timer = QTimer()
-        self.history_timer.timeout.connect(self.refresh_history_table)
-        self.history_timer.start(30000)  # every 30 seconds
+        self._video_label = QLabel("Camera preview will appear here")
+        self._video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._video_label.setMinimumSize(640, 480)
+        self._video_label.setStyleSheet("background-color: #202020; color: #aaaaaa;")
+        layout.addWidget(self._video_label)
 
-    def create_dashboard_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setSpacing(15)
+        info_row = QHBoxLayout()
+        self._gesture_label = QLabel("Gesture: -")
+        self._gesture_label.setStyleSheet("font-size: 16px; font-weight: bold;")
+        info_row.addWidget(self._gesture_label)
+        info_row.addStretch(1)
+        layout.addLayout(info_row)
 
-        status_layout = QHBoxLayout()
-        self.status_label = QLabel("● Inactive")
-        self.status_label.setStyleSheet("color: gray; font-weight: bold; font-size: 14px;")
-        self.cam_status_label = QLabel("Camera: Not started")
-        self.fps_label = QLabel("FPS: 0")
-        status_layout.addWidget(self.status_label)
-        status_layout.addStretch()
-        status_layout.addWidget(self.cam_status_label)
-        status_layout.addStretch()
-        status_layout.addWidget(self.fps_label)
-        layout.addLayout(status_layout)
+        btn_row = QHBoxLayout()
+        self._start_btn = QPushButton("Start")
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.setEnabled(False)
+        self._start_btn.clicked.connect(self._on_start_clicked)
+        self._stop_btn.clicked.connect(self._on_stop_clicked)
+        btn_row.addWidget(self._start_btn)
+        btn_row.addWidget(self._stop_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
 
-        preview_layout = QHBoxLayout()
+        return widget
 
-        preview_group = QGroupBox("Live Camera")
-        preview_group_layout = QVBoxLayout()
-        self.preview_label = QLabel()
-        self.preview_label.setMinimumSize(640, 480)
-        self.preview_label.setStyleSheet("border: 1px solid #888; background-color: #222;")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setText("Camera not started")
-        preview_group_layout.addWidget(self.preview_label)
-        preview_group.setLayout(preview_group_layout)
-        preview_layout.addWidget(preview_group, stretch=3)
+    def _on_start_clicked(self):
+        if self._running:
+            return
+        try:
+            self._thread = QThread(self)
+            self._worker = CameraWorker()
+            self._worker.moveToThread(self._thread)
 
-        info_group = QGroupBox("Gesture Info")
-        info_layout = QVBoxLayout()
-        self.gesture_label = QLabel("Current Gesture: None")
-        self.gesture_label.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
-        self.confidence_label = QLabel("Confidence: 0%")
-        self.action_label = QLabel("Last Action: None")
-        info_layout.addWidget(self.gesture_label)
-        info_layout.addWidget(self.confidence_label)
-        info_layout.addWidget(self.action_label)
-        info_layout.addStretch()
+            self._thread.started.connect(self._worker.run)
+            self._worker.frame_ready.connect(self._on_frame_ready)
+            self._worker.gesture_detected.connect(self._on_gesture_detected)
+            self._worker.action_triggered.connect(self._on_action_triggered)
+            self._worker.status_message.connect(self._on_status_message)
+            self._worker.error_occurred.connect(self._on_error)
+            self._worker.finished.connect(self._thread.quit)
 
-        btn_layout = QHBoxLayout()
-        self.start_btn = QPushButton("▶ Start Gesture Control")
-        self.start_btn.clicked.connect(self.start_camera)
-        self.start_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
-        self.stop_btn = QPushButton("⏹ Stop Gesture Control")
-        self.stop_btn.clicked.connect(self.stop_camera)
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet("background-color: #f44336; color: white; font-weight: bold;")
-        btn_layout.addWidget(self.start_btn)
-        btn_layout.addWidget(self.stop_btn)
-        info_layout.addLayout(btn_layout)
+            self._thread.start()
+            self._running = True
+            self._start_btn.setEnabled(False)
+            self._stop_btn.setEnabled(True)
+            self._status_bar.showMessage("Starting camera...")
+        except Exception:
+            logger.exception("Failed to start camera worker")
+            QMessageBox.critical(self, "Error", "Failed to start the camera worker. See logs for details.")
 
-        info_group.setLayout(info_layout)
-        preview_layout.addWidget(info_group, stretch=1)
-        layout.addLayout(preview_layout)
+    def _on_stop_clicked(self):
+        if not self._running or self._worker is None or self._thread is None:
+            return
+        self._worker.stop()
+        self._thread.quit()
+        self._thread.wait(2000)
+        self._running = False
+        self._start_btn.setEnabled(True)
+        self._stop_btn.setEnabled(False)
+        self._video_label.setText("Camera preview will appear here")
+        self._status_bar.showMessage("Stopped")
 
-        recent_group = QGroupBox("Recent Actions")
-        recent_layout = QVBoxLayout()
-        self.recent_list = QTableWidget()
-        self.recent_list.setColumnCount(3)
-        self.recent_list.setHorizontalHeaderLabels(["Time", "Gesture", "Action"])
-        self.recent_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.recent_list.setMaximumHeight(150)
-        recent_layout.addWidget(self.recent_list)
-        recent_group.setLayout(recent_layout)
-        layout.addWidget(recent_group)
+    @pyqtSlot(np.ndarray)
+    def _on_frame_ready(self, frame: np.ndarray):
+        try:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            h, w, ch = rgb.shape
+            bytes_per_line = ch * w
+            qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+            pixmap = QPixmap.fromImage(qimg).scaled(
+                self._video_label.width(), self._video_label.height(),
+                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+            )
+            self._video_label.setPixmap(pixmap)
+        except Exception:
+            logger.exception("Failed to render preview frame")
 
-        return page
+    @pyqtSlot(str)
+    def _on_gesture_detected(self, gesture_name: str):
+        self._gesture_label.setText(f"Gesture: {gesture_name}")
 
-    def create_mapping_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
+    @pyqtSlot(str, str)
+    def _on_action_triggered(self, gesture_name: str, action_name: str):
+        label = ACTION_LABELS.get(action_name, action_name)
+        self._status_bar.showMessage(f"{gesture_name} -> {label}", 3000)
+        self._refresh_history_table()
 
-        self.mapping_table = QTableWidget()
-        self.mapping_table.setColumnCount(5)
-        self.mapping_table.setHorizontalHeaderLabels(["Gesture", "Action Type", "Action Value", "Enabled", "Cooldown (ms)"])
-        self.mapping_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.mapping_table)
-        save_btn = QPushButton("Save Changes")
-        save_btn.clicked.connect(self.save_mapping_changes)
-        layout.addWidget(save_btn)
+    @pyqtSlot(str)
+    def _on_status_message(self, message: str):
+        self._status_bar.showMessage(message, 3000)
 
-        return page
+    @pyqtSlot(str)
+    def _on_error(self, message: str):
+        self._status_bar.showMessage(f"Error: {message}", 5000)
+        logger.error(message)
+    def _build_mapping_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
 
-    def create_apps_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        self.apps_table = QTableWidget()
-        self.apps_table.setColumnCount(5)
-        self.apps_table.setHorizontalHeaderLabels(["ID", "Name", "Path", "Gesture", "Enabled"])
-        self.apps_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.apps_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        layout.addWidget(self.apps_table)
-        btn_layout = QHBoxLayout()
-        add_btn = QPushButton("Add Application")
-        add_btn.clicked.connect(self.add_app)
-        edit_btn = QPushButton("Edit Selected")
-        edit_btn.clicked.connect(self.edit_app)
-        delete_btn = QPushButton("Delete Selected")
-        delete_btn.clicked.connect(self.delete_app)
+        self._mapping_table = QTableWidget(0, 2)
+        self._mapping_table.setHorizontalHeaderLabels(["Gesture", "Action"])
+        self._mapping_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._mapping_table)
+
+        btn_row = QHBoxLayout()
+        save_btn = QPushButton("Save Mappings")
+        save_btn.clicked.connect(self._save_mappings)
+        reset_btn = QPushButton("Reload from Database")
+        reset_btn.clicked.connect(self._refresh_mapping_table)
+        btn_row.addWidget(save_btn)
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        return widget
+
+    def _refresh_mapping_table(self):
+        mappings = database.get_all_mappings()
+        gestures = [g for g in Gesture if g != Gesture.NONE]
+        self._mapping_table.setRowCount(len(gestures))
+
+        for row, gesture in enumerate(gestures):
+            gesture_item = QTableWidgetItem(gesture.value)
+            gesture_item.setFlags(gesture_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._mapping_table.setItem(row, 0, gesture_item)
+
+            combo = QComboBox()
+            for action_value, label in ACTION_LABELS.items():
+                combo.addItem(label, userData=action_value)
+            current_action = mappings.get(gesture.value, {}).get("action", ActionType.NONE.value)
+            idx = combo.findData(current_action)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._mapping_table.setCellWidget(row, 1, combo)
+
+    def _save_mappings(self):
+        try:
+            for row in range(self._mapping_table.rowCount()):
+                gesture_name = self._mapping_table.item(row, 0).text()
+                combo: QComboBox = self._mapping_table.cellWidget(row, 1)
+                action_value = combo.currentData()
+                database.set_mapping(gesture_name, action_value)
+            self._reload_worker_settings()
+            self._status_bar.showMessage("Gesture mappings saved.", 3000)
+        except Exception:
+            logger.exception("Failed to save mappings")
+            QMessageBox.warning(self, "Error", "Failed to save gesture mappings.")
+
+    def _build_apps_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+
+        quick_group = QGroupBox("Quick setup: hold up 3 fingers to launch an app")
+        quick_form = QFormLayout(quick_group)
+        quick_row = QHBoxLayout()
+        self._three_finger_path_edit = QLineEdit()
+        self._three_finger_path_edit.setPlaceholderText("Executable path")
+        three_finger_browse_btn = QPushButton("Browse...")
+        three_finger_browse_btn.clicked.connect(self._browse_three_finger_app_path)
+        quick_row.addWidget(self._three_finger_path_edit)
+        quick_row.addWidget(three_finger_browse_btn)
+        quick_form.addRow("Application:", quick_row)
+        three_finger_set_btn = QPushButton("Set")
+        three_finger_set_btn.clicked.connect(self._set_three_finger_app)
+        quick_form.addRow(three_finger_set_btn)
+        layout.addWidget(quick_group)
+
+        layout.addWidget(QLabel(
+            "Or register an application below, then set the matching gesture's "
+            "action to 'Launch custom application' in the Gesture Mapping tab, "
+            "and pick this app's name in the Custom App column below."
+        ))
+
+        self._apps_table = QTableWidget(0, 3)
+        self._apps_table.setHorizontalHeaderLabels(["Name", "Path", "Assigned Gesture"])
+        self._apps_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._apps_table)
+
+        form_row = QHBoxLayout()
+        self._app_name_edit = QLineEdit()
+        self._app_name_edit.setPlaceholderText("App name (e.g. Notepad)")
+        self._app_path_edit = QLineEdit()
+        self._app_path_edit.setPlaceholderText("Executable path")
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse_app_path)
+        add_btn = QPushButton("Add / Update")
+        add_btn.clicked.connect(self._add_custom_app)
+        form_row.addWidget(self._app_name_edit)
+        form_row.addWidget(self._app_path_edit)
+        form_row.addWidget(browse_btn)
+        form_row.addWidget(add_btn)
+        layout.addLayout(form_row)
+
+        assign_row = QHBoxLayout()
+        assign_row.addWidget(QLabel("Assign to gesture:"))
+        self._app_gesture_combo = QComboBox()
+        for gesture in Gesture:
+            if gesture != Gesture.NONE:
+                self._app_gesture_combo.addItem(gesture.value)
+        assign_row.addWidget(self._app_gesture_combo)
+        assign_btn = QPushButton("Assign")
+        assign_btn.clicked.connect(self._assign_app_to_gesture)
+        assign_row.addWidget(assign_btn)
+        assign_row.addStretch(1)
+        layout.addLayout(assign_row)
+
+        return widget
+
+    def _browse_three_finger_app_path(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select application")
+        if path:
+            self._three_finger_path_edit.setText(path)
+
+    def _set_three_finger_app(self):
+        path = self._three_finger_path_edit.text().strip()
+        if not path:
+            QMessageBox.warning(self, "Missing info", "Please choose an application path.")
+            return
+        try:
+            database.set_custom_app("Three-Finger App", path)
+            database.set_mapping(Gesture.THREE_FINGERS.value, ActionType.CUSTOM_APP.value, path)
+            self._refresh_apps_table()
+            self._refresh_mapping_table()
+            self._reload_worker_settings()
+            self._status_bar.showMessage("Three-finger gesture will now launch this application.", 3000)
+        except Exception:
+            logger.exception("Failed to set three-finger quick app")
+            QMessageBox.warning(self, "Error", "Failed to set the three-finger application.")
+
+    def _load_three_finger_field(self):
+        mappings = database.get_all_mappings()
+        info = mappings.get(Gesture.THREE_FINGERS.value, {})
+        if info.get("action") == ActionType.CUSTOM_APP.value and info.get("custom_app_path"):
+            self._three_finger_path_edit.setText(info["custom_app_path"])
+
+    def _browse_app_path(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select application")
+        if path:
+            self._app_path_edit.setText(path)
+
+    def _add_custom_app(self):
+        name = self._app_name_edit.text().strip()
+        path = self._app_path_edit.text().strip()
+        if not name or not path:
+            QMessageBox.warning(self, "Missing info", "Please provide both a name and a path.")
+            return
+        try:
+            database.set_custom_app(name, path)
+            self._refresh_apps_table()
+            self._status_bar.showMessage(f"Saved application '{name}'.", 3000)
+        except Exception:
+            logger.exception("Failed to save custom app")
+            QMessageBox.warning(self, "Error", "Failed to save the custom application.")
+
+    def _assign_app_to_gesture(self):
+        selected_rows = self._apps_table.selectionModel().selectedRows()
+        if not selected_rows:
+            QMessageBox.information(self, "Select an app", "Select an application row first.")
+            return
+        row = selected_rows[0].row()
+        name = self._apps_table.item(row, 0).text()
+        path = self._apps_table.item(row, 1).text()
+        gesture = self._app_gesture_combo.currentText()
+        try:
+            database.set_mapping(gesture, ActionType.CUSTOM_APP.value, path)
+            self._apps_table.setItem(row, 2, QTableWidgetItem(gesture))
+            self._refresh_mapping_table()
+            self._reload_worker_settings()
+            self._status_bar.showMessage(f"Assigned '{name}' to gesture {gesture}.", 3000)
+        except Exception:
+            logger.exception("Failed to assign app to gesture")
+            QMessageBox.warning(self, "Error", "Failed to assign the application.")
+
+    def _refresh_apps_table(self):
+        apps = database.get_custom_apps()
+        mappings = database.get_all_mappings()
+        path_to_gesture = {}
+        for gesture_name, info in mappings.items():
+            if info.get("action") == ActionType.CUSTOM_APP.value and info.get("custom_app_path"):
+                path_to_gesture[info["custom_app_path"]] = gesture_name
+
+        self._apps_table.setRowCount(len(apps))
+        for row, (name, path) in enumerate(apps.items()):
+            self._apps_table.setItem(row, 0, QTableWidgetItem(name))
+            self._apps_table.setItem(row, 1, QTableWidgetItem(path))
+            self._apps_table.setItem(row, 2, QTableWidgetItem(path_to_gesture.get(path, "")))
+    def _build_settings_tab(self) -> QWidget:
+        widget = QWidget()
+        outer = QVBoxLayout(widget)
+
+        timing_group = QGroupBox("Gesture Timing")
+        timing_form = QFormLayout(timing_group)
+
+        self._hold_time_spin = QSpinBox()
+        self._hold_time_spin.setRange(100, 3000)
+        self._hold_time_spin.setSuffix(" ms")
+        timing_form.addRow("Hold time before trigger:", self._hold_time_spin)
+
+        self._cooldown_spin = QSpinBox()
+        self._cooldown_spin.setRange(100, 5000)
+        self._cooldown_spin.setSuffix(" ms")
+        timing_form.addRow("Per-gesture cooldown:", self._cooldown_spin)
+
+        self._swipe_threshold_spin = QDoubleSpinBox()
+        self._swipe_threshold_spin.setRange(0.03, 0.5)
+        self._swipe_threshold_spin.setSingleStep(0.01)
+        self._swipe_threshold_spin.setDecimals(2)
+        timing_form.addRow("Swipe threshold (0-1):", self._swipe_threshold_spin)
+
+        self._swipe_cooldown_spin = QSpinBox()
+        self._swipe_cooldown_spin.setRange(100, 5000)
+        self._swipe_cooldown_spin.setSuffix(" ms")
+        timing_form.addRow("Swipe cooldown:", self._swipe_cooldown_spin)
+
+        outer.addWidget(timing_group)
+
+        perf_group = QGroupBox("Performance")
+        perf_form = QFormLayout(perf_group)
+
+        self._camera_index_spin = QSpinBox()
+        self._camera_index_spin.setRange(0, 10)
+        perf_form.addRow("Camera index:", self._camera_index_spin)
+
+        self._capture_w_spin = QSpinBox()
+        self._capture_w_spin.setRange(320, 1920)
+        perf_form.addRow("Capture width:", self._capture_w_spin)
+
+        self._capture_h_spin = QSpinBox()
+        self._capture_h_spin.setRange(240, 1080)
+        perf_form.addRow("Capture height:", self._capture_h_spin)
+
+        self._process_every_n_spin = QSpinBox()
+        self._process_every_n_spin.setRange(1, 10)
+        perf_form.addRow("Process every Nth frame:", self._process_every_n_spin)
+
+        self._mirror_checkbox = QCheckBox("Mirror preview (selfie view)")
+        perf_form.addRow(self._mirror_checkbox)
+
+        outer.addWidget(perf_group)
+
+        mouse_group = QGroupBox("Mouse Control")
+        mouse_form = QFormLayout(mouse_group)
+
+        self._mouse_sensitivity_spin = QDoubleSpinBox()
+        self._mouse_sensitivity_spin.setRange(0.2, 5.0)
+        self._mouse_sensitivity_spin.setSingleStep(0.1)
+        mouse_form.addRow("Sensitivity (higher = less hand movement needed):", self._mouse_sensitivity_spin)
+
+        self._mouse_smoothing_spin = QDoubleSpinBox()
+        self._mouse_smoothing_spin.setRange(0.05, 1.0)
+        self._mouse_smoothing_spin.setSingleStep(0.05)
+        mouse_form.addRow("Smoothing (higher = snappier):", self._mouse_smoothing_spin)
+
+        outer.addWidget(mouse_group)
+
+        save_btn = QPushButton("Save Settings")
+        save_btn.clicked.connect(self._save_settings)
+        outer.addWidget(save_btn)
+        outer.addStretch(1)
+
+        return widget
+
+    def _load_settings_into_form(self):
+        s = database.get_all_settings()
+        self._hold_time_spin.setValue(int(s.get("hold_time_ms", 600)))
+        self._cooldown_spin.setValue(int(s.get("gesture_cooldown_ms", 900)))
+        self._swipe_threshold_spin.setValue(float(s.get("swipe_threshold", 0.13)))
+        self._swipe_cooldown_spin.setValue(int(s.get("swipe_cooldown_ms", 700)))
+        self._camera_index_spin.setValue(int(s.get("camera_index", 0)))
+        self._capture_w_spin.setValue(int(s.get("capture_width", 640)))
+        self._capture_h_spin.setValue(int(s.get("capture_height", 480)))
+        self._process_every_n_spin.setValue(int(s.get("process_every_n_frames", 3)))
+        self._mirror_checkbox.setChecked(str(s.get("mirror_preview", "1")) == "1")
+        self._mouse_sensitivity_spin.setValue(float(s.get("mouse_sensitivity", 1.8)))
+        self._mouse_smoothing_spin.setValue(float(s.get("mouse_smoothing_alpha", 0.4)))
+
+    def _save_settings(self):
+        try:
+            values = {
+                "hold_time_ms": self._hold_time_spin.value(),
+                "gesture_cooldown_ms": self._cooldown_spin.value(),
+                "swipe_threshold": self._swipe_threshold_spin.value(),
+                "swipe_cooldown_ms": self._swipe_cooldown_spin.value(),
+                "camera_index": self._camera_index_spin.value(),
+                "capture_width": self._capture_w_spin.value(),
+                "capture_height": self._capture_h_spin.value(),
+                "process_every_n_frames": self._process_every_n_spin.value(),
+                "mirror_preview": "1" if self._mirror_checkbox.isChecked() else "0",
+                "mouse_sensitivity": self._mouse_sensitivity_spin.value(),
+                "mouse_smoothing_alpha": self._mouse_smoothing_spin.value(),
+            }
+            database.set_settings_bulk(values)
+            self._reload_worker_settings()
+            self._status_bar.showMessage(
+                "Settings saved. Camera/resolution changes apply next time you press Start.", 4000
+            )
+        except Exception:
+            logger.exception("Failed to save settings")
+            QMessageBox.warning(self, "Error", "Failed to save settings.")
+
+    def _reload_worker_settings(self):
+        if self._worker is not None and self._running:
+            try:
+                self._worker.reload_settings()
+            except Exception:
+                logger.exception("Failed to push settings to running worker")
+
+    def _build_history_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+
+        self._history_table = QTableWidget(0, 3)
+        self._history_table.setHorizontalHeaderLabels(["Timestamp", "Gesture", "Action"])
+        self._history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._history_table)
+
+        btn_row = QHBoxLayout()
         refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_apps_table)
-        btn_layout.addWidget(add_btn)
-        btn_layout.addWidget(edit_btn)
-        btn_layout.addWidget(delete_btn)
-        btn_layout.addWidget(refresh_btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        return page
-
-    def create_settings_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-
-        self.cam_index_spin = QSpinBox()
-        self.cam_index_spin.setRange(0, 10)
-        self.cam_index_spin.setToolTip("Camera index (usually 0 for built‑in webcam)")
-        form.addRow("Camera Index:", self.cam_index_spin)
-
-        self.conf_thresh_spin = QDoubleSpinBox()
-        self.conf_thresh_spin.setRange(0.1, 1.0)
-        self.conf_thresh_spin.setSingleStep(0.05)
-        self.conf_thresh_spin.setToolTip("Minimum confidence to accept a gesture")
-        form.addRow("Confidence Threshold:", self.conf_thresh_spin)
-
-        self.cursor_sens_spin = QDoubleSpinBox()
-        self.cursor_sens_spin.setRange(0.1, 5.0)
-        self.cursor_sens_spin.setSingleStep(0.1)
-        self.cursor_sens_spin.setToolTip("Mouse movement sensitivity (1.0 = normal)")
-        form.addRow("Cursor Sensitivity:", self.cursor_sens_spin)
-
-        self.volume_step_spin = QSpinBox()
-        self.volume_step_spin.setRange(1, 20)
-        self.volume_step_spin.setToolTip("Volume change percentage per gesture")
-        form.addRow("Volume Step (%):", self.volume_step_spin)
-
-        self.screenshot_folder_edit = QLineEdit()
-        self.screenshot_folder_edit.setReadOnly(True)
-        folder_btn = QPushButton("Browse...")
-        folder_btn.clicked.connect(self.browse_screenshot_folder)
-        folder_layout = QHBoxLayout()
-        folder_layout.addWidget(self.screenshot_folder_edit)
-        folder_layout.addWidget(folder_btn)
-        form.addRow("Screenshot Folder:", folder_layout)
-
-        save_settings_btn = QPushButton("Save Settings")
-        save_settings_btn.clicked.connect(self.save_settings)
-        form.addRow("", save_settings_btn)
-
-        layout.addLayout(form)
-        layout.addStretch()
-        return page
-
-    def create_history_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-
-        self.history_table = QTableWidget()
-        self.history_table.setColumnCount(4)
-        self.history_table.setHorizontalHeaderLabels(["ID", "Timestamp", "Gesture", "Action"])
-        self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.history_table)
-
-        btn_layout = QHBoxLayout()
+        refresh_btn.clicked.connect(self._refresh_history_table)
         clear_btn = QPushButton("Clear History")
-        clear_btn.clicked.connect(self.clear_history)
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_history_table)
-        btn_layout.addWidget(clear_btn)
-        btn_layout.addWidget(refresh_btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
+        clear_btn.clicked.connect(self._clear_history)
+        btn_row.addWidget(refresh_btn)
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
 
-        return page
+        return widget
 
-    def switch_page(self, index):
-        self.content_stack.setCurrentIndex(index)
+    def _refresh_history_table(self):
+        try:
+            rows = database.get_history(limit=300)
+        except Exception:
+            logger.exception("Failed to load history")
+            rows = []
+        self._history_table.setRowCount(len(rows))
+        for row, entry in enumerate(rows):
+            self._history_table.setItem(row, 0, QTableWidgetItem(entry.get("timestamp", "")))
+            self._history_table.setItem(row, 1, QTableWidgetItem(entry.get("gesture", "")))
+            action_label = ACTION_LABELS.get(entry.get("action", ""), entry.get("action", ""))
+            self._history_table.setItem(row, 2, QTableWidgetItem(action_label))
 
-    def start_camera(self):
-        if self.camera_running:
-            return
-        cam_index = int(db.get_setting("camera_index") or 0)
-        self.worker_thread = QThread()
-        self.worker = CameraWorker(camera_index=cam_index)
-        self.worker.moveToThread(self.worker_thread)
-
-        self.worker_thread.started.connect(self.worker.start)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
-        self.worker.frame_ready.connect(self.update_preview)
-        self.worker.gesture_updated.connect(self.update_gesture_info)
-        self.worker.action_executed.connect(self.on_action_executed)
-        self.worker.status_message.connect(self.status_bar.showMessage)
-        self.worker.fps_updated.connect(self.update_fps)
-
-
-        self.worker_thread.start()
-        self.camera_running = True
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.status_label.setText("● Active")
-        self.status_label.setStyleSheet("color: green; font-weight: bold; font-size: 14px;")
-        self.cam_status_label.setText("Camera: Connected")
-        self.status_bar.showMessage("Gesture control started")
-
-
-        self.preview_label.setText("")
-
-    def stop_camera(self):
-        if not self.camera_running or not self.worker:
-            return
-        self.worker.stop()
-        self.worker_thread.quit()
-        self.worker_thread.wait()
-        self.worker = None
-        self.worker_thread = None
-        self.camera_running = False
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("● Inactive")
-        self.status_label.setStyleSheet("color: gray; font-weight: bold; font-size: 14px;")
-        self.cam_status_label.setText("Camera: Stopped")
-        self.preview_label.setText("Camera not started")
-        self.preview_label.setPixmap(QPixmap())
-        self.status_bar.showMessage("Gesture control stopped")
-        self.fps_label.setText("FPS: 0")
+    def _clear_history(self):
+        reply = QMessageBox.question(
+            self,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            database.clear_history()
+            self._refresh_history_table()
 
     def closeEvent(self, event):
-        """Ensure camera is stopped when window closes."""
-        if self.camera_running:
-            self.stop_camera()
+        try:
+            if self._running:
+                self._on_stop_clicked()
+        except Exception:
+            logger.exception("Error while stopping worker on close")
         event.accept()
-
-    def update_preview(self, frame):
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        bytes_per_line = ch * w
-        qt_img = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(qt_img)
-        label_size = self.preview_label.size()
-        scaled = pixmap.scaled(label_size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        self.preview_label.setPixmap(scaled)
-
-    def update_gesture_info(self, gesture, confidence):
-        self.gesture_label.setText(f"Current Gesture: {gesture}")
-        self.confidence_label.setText(f"Confidence: {confidence*100:.1f}%")
-
-    def update_fps(self, fps):
-        self.fps_label.setText(f"FPS: {fps:.1f}")
-
-    def on_action_executed(self, action_desc, status):
-        self.action_label.setText(f"Last Action: {action_desc} ({status})")
-        self.refresh_recent_actions()
-
-    def refresh_recent_actions(self):
-        history = db.get_recent_history(limit=10)
-        self.recent_list.setRowCount(len(history))
-        for i, row in enumerate(history):
-            self.recent_list.setItem(i, 0, QTableWidgetItem(row['timestamp']))
-            self.recent_list.setItem(i, 1, QTableWidgetItem(row['gesture']))
-            self.recent_list.setItem(i, 2, QTableWidgetItem(row['action']))
-
-    def refresh_mapping_table(self):
-        mappings = db.get_all_mappings()
-        self.mapping_table.setRowCount(len(mappings))
-        for i, m in enumerate(mappings):
-            self.mapping_table.setItem(i, 0, QTableWidgetItem(m['gesture']))
-            self.mapping_table.setItem(i, 1, QTableWidgetItem(m['action_type']))
-            self.mapping_table.setItem(i, 2, QTableWidgetItem(m['action_value'] or ''))
-            chk = QCheckBox()
-            chk.setChecked(bool(m['enabled']))
-            self.mapping_table.setCellWidget(i, 3, chk)
-            cooldown_item = QTableWidgetItem(str(m['cooldown']))
-            self.mapping_table.setItem(i, 4, cooldown_item)
-
-    def save_mapping_changes(self):
-        for i in range(self.mapping_table.rowCount()):
-            gesture_item = self.mapping_table.item(i, 0)
-            if not gesture_item:
-                continue
-            gesture = gesture_item.text()
-            action_type = self.mapping_table.item(i, 1).text()
-            action_value = self.mapping_table.item(i, 2).text()
-            enabled = self.mapping_table.cellWidget(i, 3).isChecked()
-            cooldown = int(self.mapping_table.item(i, 4).text())
-            db.update_mapping(gesture, action_type, action_value, enabled, cooldown)
-        QMessageBox.information(self, "Success", "Mappings updated successfully.")
-        self.refresh_mapping_table()
-
-    def refresh_apps_table(self):
-        apps = db.get_all_apps()
-        self.apps_table.setRowCount(len(apps))
-        for i, app in enumerate(apps):
-            self.apps_table.setItem(i, 0, QTableWidgetItem(str(app['id'])))
-            self.apps_table.setItem(i, 1, QTableWidgetItem(app['name']))
-            self.apps_table.setItem(i, 2, QTableWidgetItem(app['path']))
-            self.apps_table.setItem(i, 3, QTableWidgetItem(app['gesture'] or ''))
-            chk = QCheckBox()
-            chk.setChecked(bool(app['enabled']))
-            self.apps_table.setCellWidget(i, 4, chk)
-
-    def add_app(self):
-        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Add Application")
-        layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        name_edit = QLineEdit()
-        path_edit = QLineEdit()
-        path_edit.setReadOnly(True)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(lambda: self._browse_exe(path_edit))
-        path_layout = QHBoxLayout()
-        path_layout.addWidget(path_edit)
-        path_layout.addWidget(browse_btn)
-        gesture_combo = QComboBox()
-        mappings = db.get_all_mappings()
-        for m in mappings:
-            gesture_combo.addItem(m['gesture'])
-        form.addRow("Name:", name_edit)
-        form.addRow("Executable Path:", path_layout)
-        form.addRow("Assign Gesture:", gesture_combo)
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            name = name_edit.text().strip()
-            path = path_edit.text().strip()
-            gesture = gesture_combo.currentText()
-            if not name or not path:
-                QMessageBox.warning(self, "Error", "Please fill all fields.")
-                return
-            if not os.path.exists(path):
-                QMessageBox.warning(self, "Error", "Executable not found.")
-                return
-            db.add_app(name, path, gesture)
-            self.refresh_apps_table()
-            self.status_bar.showMessage(f"Application '{name}' added.")
-
-    def _browse_exe(self, line_edit):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Select Executable", "", "Executable files (*.exe);;All files (*)")
-        if file_path:
-            line_edit.setText(file_path)
-
-    def edit_app(self):
-        selected = self.apps_table.currentRow()
-        if selected < 0:
-            QMessageBox.warning(self, "Error", "Please select an application to edit.")
-            return
-        app_id = int(self.apps_table.item(selected, 0).text())
-        app_data = db.get_app_by_id(app_id)
-        if not app_data:
-            return
-        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Edit Application")
-        layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        name_edit = QLineEdit(app_data['name'])
-        path_edit = QLineEdit(app_data['path'])
-        path_edit.setReadOnly(True)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(lambda: self._browse_exe(path_edit))
-        path_layout = QHBoxLayout()
-        path_layout.addWidget(path_edit)
-        path_layout.addWidget(browse_btn)
-        gesture_combo = QComboBox()
-        mappings = db.get_all_mappings()
-        for m in mappings:
-            gesture_combo.addItem(m['gesture'])
-        gesture_combo.setCurrentText(app_data['gesture'] or '')
-        form.addRow("Name:", name_edit)
-        form.addRow("Executable Path:", path_layout)
-        form.addRow("Assign Gesture:", gesture_combo)
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            name = name_edit.text().strip()
-            path = path_edit.text().strip()
-            gesture = gesture_combo.currentText()
-            if not name or not path:
-                QMessageBox.warning(self, "Error", "Please fill all fields.")
-                return
-            if not os.path.exists(path):
-                QMessageBox.warning(self, "Error", "Executable not found.")
-                return
-            db.update_app(app_id, name, path, gesture)
-            self.refresh_apps_table()
-            self.status_bar.showMessage(f"Application '{name}' updated.")
-
-    def delete_app(self):
-        selected = self.apps_table.currentRow()
-        if selected < 0:
-            QMessageBox.warning(self, "Error", "Please select an application to delete.")
-            return
-        app_id = int(self.apps_table.item(selected, 0).text())
-        reply = QMessageBox.question(self, "Confirm Delete", "Are you sure you want to delete this application?",
-                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        if reply == QMessageBox.StandardButton.Yes:
-            db.delete_app(app_id)
-            self.refresh_apps_table()
-            self.status_bar.showMessage("Application deleted.")
-
-    def load_settings_to_ui(self):
-        settings = db.get_all_settings()
-        self.cam_index_spin.setValue(int(db.get_setting("camera_index") or 0))
-        self.conf_thresh_spin.setValue(float(db.get_setting("confidence_threshold") or 0.7))
-        self.cursor_sens_spin.setValue(float(db.get_setting("cursor_sensitivity") or 1.0))
-        self.volume_step_spin.setValue(int(db.get_setting("volume_step") or 5))
-        folder = db.get_setting("screenshot_folder") or "~/Pictures/GestureScreenshots"
-        self.screenshot_folder_edit.setText(os.path.expanduser(folder))
-
-    def save_settings(self):
-        db.set_setting("camera_index", str(self.cam_index_spin.value()))
-        db.set_setting("confidence_threshold", str(self.conf_thresh_spin.value()))
-        db.set_setting("cursor_sensitivity", str(self.cursor_sens_spin.value()))
-        db.set_setting("volume_step", str(self.volume_step_spin.value()))
-        db.set_setting("screenshot_folder", self.screenshot_folder_edit.text())
-        QMessageBox.information(self, "Settings Saved", "Settings updated successfully.")
-        self.status_bar.showMessage("Settings saved.")
-
-    def browse_screenshot_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Screenshot Folder")
-        if folder:
-            self.screenshot_folder_edit.setText(folder)
-
-    def refresh_history_table(self):
-        history = db.get_recent_history(limit=100)
-        self.history_table.setRowCount(len(history))
-        for i, row in enumerate(history):
-            self.history_table.setItem(i, 0, QTableWidgetItem(str(row['id'])))
-            self.history_table.setItem(i, 1, QTableWidgetItem(row['timestamp']))
-            self.history_table.setItem(i, 2, QTableWidgetItem(row['gesture']))
-            self.history_table.setItem(i, 3, QTableWidgetItem(row['action']))
-
-    def clear_history(self):
-        reply = QMessageBox.question(self, "Clear History", "Delete all history entries?",
-                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        if reply == QMessageBox.StandardButton.Yes:
-            db.clear_history()
-            self.refresh_history_table()
-            self.refresh_recent_actions()
-            self.status_bar.showMessage("History cleared.")
