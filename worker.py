@@ -1,330 +1,541 @@
+from __future__ import annotations
+
+import logging
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Optional
+
 import cv2
-import mediapipe as mp
 import numpy as np
 import pyautogui
-import webbrowser
-import subprocess
-import os
-from datetime import datetime
-from PyQt6.QtCore import QObject, pyqtSignal, QThread, QMutex, QWaitCondition
-from constants import Gesture
-import database as db
-import logging
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+
+import database
+from constants import (
+    ActionType,
+    Gesture,
+    SWIPE_GESTURES,
+    PINCH_DISTANCE_THRESHOLD,
+    VOLUME_STEPS,
+    VOLUME_KEY_DELAY_S,
+    MOUSE_DEAD_ZONE,
+    MOUSE_ACTIVE_MARGIN_MIN,
+    MOUSE_ACTIVE_MARGIN_MAX,
+)
 
 logger = logging.getLogger(__name__)
 
+pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0 
+
+try:
+    import mediapipe as mp
+    _MEDIAPIPE_AVAILABLE = True
+except ImportError: 
+    mp = None
+    _MEDIAPIPE_AVAILABLE = False
+    logger.error("mediapipe is not installed; hand detection will be disabled")
+
+_FINGER_JOINTS = {
+    "thumb": (4, 3, 2),
+    "index": (8, 6, 5),
+    "middle": (12, 10, 9),
+    "ring": (16, 14, 13),
+    "pinky": (20, 18, 17),
+}
+_WRIST = 0
+_THUMB_TIP = 4
+_INDEX_TIP = 8
+
+
+@dataclass
+class _SwipeSample:
+    t: float
+    x: float
+    y: float
+
+
+@dataclass
+class _GestureState:
+
+    current_raw: Gesture = Gesture.NONE
+    hold_start_ts: float = 0.0
+    triggered_since_hold: bool = False
+    last_trigger_ts: dict = field(default_factory=dict)  
+    released: bool = True 
+
+
 class CameraWorker(QObject):
 
-    frame_ready = pyqtSignal(np.ndarray)       
-    gesture_updated = pyqtSignal(str, float)   
-    action_executed = pyqtSignal(str, str)     
+    frame_ready = pyqtSignal(np.ndarray)
+    gesture_detected = pyqtSignal(str)
+    action_triggered = pyqtSignal(str, str)
     status_message = pyqtSignal(str)
-    fps_updated = pyqtSignal(float)
+    error_occurred = pyqtSignal(str)
+    finished = pyqtSignal()
 
-    def __init__(self, camera_index=0):
-        super().__init__()
-        self.camera_index = camera_index
-        self.running = False
-        self.mutex = QMutex()
-        self.cond = QWaitCondition()
-        self.cap = None
-        self.hands = None
-        self.mp_drawing = mp.solutions.drawing_utils
-        self.mp_hands = mp.solutions.hands
+    def __init__(self, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self._running = False
+        self._cap: Optional[cv2.VideoCapture] = None
+        self._hands = None
 
-        self.prev_gesture = None
-        self.gesture_start_time = None
-        self.cooldown_until = None
-        self.last_action_time = 0
+        self._camera_index = 0
+        self._capture_w = 640
+        self._capture_h = 480
+        self._process_every_n = 3
+        self._hold_time_ms = 600
+        self._gesture_cooldown_ms = 900
+        self._swipe_threshold = 0.13
+        self._swipe_cooldown_ms = 700
+        self._swipe_window_ms = 500
+        self._mouse_sensitivity = 1.8
+        self._mouse_smoothing_alpha = 0.4
+        self._mirror_preview = True
 
-        self.hand_centers = []
-        self.swipe_buffer = 10
+        self._mappings: dict = {}
+        self._custom_apps: dict = {}
 
-        self.smooth_x = None
-        self.smooth_y = None
-        self.smoothing_factor = 0.7
+        self._frame_count = 0
+        self._state = _GestureState()
+        self._swipe_history: deque[_SwipeSample] = deque(maxlen=32)
+        self._swipe_cooldown_until = 0.0
+        self._mouse_smoothed_x: Optional[float] = None
+        self._mouse_smoothed_y: Optional[float] = None
+        self._in_mouse_mode = False
 
-        self.frame_count = 0
-        self.fps_timer = 0
-        self.current_fps = 0
+        self._screen_w, self._screen_h = 1920, 1080
+        try:
+            self._screen_w, self._screen_h = pyautogui.size()
+        except Exception:
+            logger.exception("Could not read screen size, using default 1920x1080")
 
-    def start(self):
-        self.running = True
-        self.thread = QThread()
-        self.moveToThread(self.thread)
-        self.thread.started.connect(self._run)
-        self.thread.start()
-        logger.info("Camera worker started.")
+        self.reload_settings()
 
+    @pyqtSlot()
+    def reload_settings(self):
+        """Reload mappings / settings / custom apps from the database.
+        Safe to call while the worker is running (e.g. after the user
+        edits Settings or Gesture Mapping tabs)."""
+        try:
+            settings = database.get_all_settings()
+            self._camera_index = int(settings.get("camera_index", 0))
+            self._capture_w = int(settings.get("capture_width", 640))
+            self._capture_h = int(settings.get("capture_height", 480))
+            self._process_every_n = max(1, int(settings.get("process_every_n_frames", 3)))
+            self._hold_time_ms = int(settings.get("hold_time_ms", 600))
+            self._gesture_cooldown_ms = int(settings.get("gesture_cooldown_ms", 900))
+            self._swipe_threshold = float(settings.get("swipe_threshold", 0.13))
+            self._swipe_cooldown_ms = int(settings.get("swipe_cooldown_ms", 700))
+            self._mouse_sensitivity = float(settings.get("mouse_sensitivity", 1.8))
+            self._mouse_smoothing_alpha = float(settings.get("mouse_smoothing_alpha", 0.4))
+            self._mirror_preview = str(settings.get("mirror_preview", "1")) == "1"
+
+            self._mappings = database.get_all_mappings()
+            self._custom_apps = database.get_custom_apps()
+            logger.info("Settings reloaded")
+        except Exception:
+            logger.exception("Failed to reload settings; keeping previous values")
+            self.error_occurred.emit("Failed to reload settings, using previous values.")
+
+    @pyqtSlot()
     def stop(self):
-        self.running = False
-        if self.thread:
-            self.thread.quit()
-            self.thread.wait()
-            self.thread = None
-        if self.cap:
-            self.cap.release()
-        logger.info("Camera worker stopped.")
+        self._running = False
 
-    def _run(self):
-        confidence_thresh = float(db.get_setting("confidence_threshold") or 0.7)
-        sensitivity = float(db.get_setting("cursor_sensitivity") or 1.0)
-        volume_step = int(db.get_setting("volume_step") or 5)
-
-        self.cap = cv2.VideoCapture(self.camera_index)
-        if not self.cap.isOpened():
-            self.status_message.emit(f"Failed to open camera {self.camera_index}")
-            logger.error(f"Camera {self.camera_index} not available.")
-            return
-        self.status_message.emit(f"Camera {self.camera_index} opened.")
-
-        self.hands = self.mp_hands.Hands(
-            static_image_mode=False,
-            max_num_hands=1,
-            min_detection_confidence=confidence_thresh,
-            min_tracking_confidence=0.5
-        )
-
+    @pyqtSlot()
+    def run(self):
+        """Main capture/process loop. Intended to run in a QThread via
+        `thread.started.connect(worker.run)`."""
+        self._running = True
         try:
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-            from comtypes import CLSCTX_ALL
-            devices = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            self.volume_interface = interface.QueryInterface(IAudioEndpointVolume)
-        except Exception as e:
-            logger.warning("pycaw not available, volume control will use keyboard shortcuts.")
-            self.volume_interface = None
+            self._open_camera()
+        except Exception as exc:
+            logger.exception("Failed to open camera")
+            self.error_occurred.emit(f"Could not open camera: {exc}")
+            self._running = False
 
-        last_frame_time = cv2.getTickCount()
-        while self.running:
-            ret, frame = self.cap.read()
-            if not ret:
-                continue 
-
-            annotated, gesture_name, confidence, landmarks = self._process_frame(frame)
-
-            self.frame_ready.emit(annotated)
-
-            self.frame_count += 1
-            now = cv2.getTickCount()
-            elapsed = (now - last_frame_time) / cv2.getTickFrequency()
-            if elapsed >= 1.0:
-                self.current_fps = self.frame_count / elapsed
-                self.fps_updated.emit(self.current_fps)
-                self.frame_count = 0
-                last_frame_time = now
-
-            if gesture_name != Gesture.NONE.value and confidence >= confidence_thresh:
-                self.gesture_updated.emit(gesture_name, confidence)
-                self._handle_gesture(gesture_name, landmarks, sensitivity, volume_step)
-            else:
-                self.gesture_updated.emit(Gesture.NONE.value, 0.0)
-
-            QThread.msleep(10)
-
-        self.cap.release()
-        self.status_message.emit("Camera stopped.")
-
-    def _process_frame(self, frame):
-        """Return (annotated_frame, gesture_name, confidence, landmarks)."""
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = self.hands.process(rgb)
-        annotated = frame.copy()
-        gesture = Gesture.NONE.value
-        confidence = 0.0
-        landmarks = []
-
-        if results.multi_hand_landmarks:
-            for hand_landmarks in results.multi_hand_landmarks:
-                self.mp_drawing.draw_landmarks(
-                    annotated,
-                    hand_landmarks,
-                    self.mp_hands.HAND_CONNECTIONS,
-                    self.mp_drawing.DrawingSpec(color=(0,255,0), thickness=2, circle_radius=2),
-                    self.mp_drawing.DrawingSpec(color=(0,0,255), thickness=2)
+        if _MEDIAPIPE_AVAILABLE and self._hands is None:
+            try:
+                self._hands = mp.solutions.hands.Hands(
+                    static_image_mode=False,
+                    max_num_hands=1,
+                    min_detection_confidence=0.6,
+                    min_tracking_confidence=0.5,
                 )
-                h, w, _ = frame.shape
-                lm_list = [(lm.x, lm.y, lm.z) for lm in hand_landmarks.landmark]
-                landmarks = lm_list
-                gesture, confidence = self._classify_gesture(lm_list, w, h)
-                break  
+            except Exception:
+                logger.exception("Failed to initialize MediaPipe Hands")
+                self.error_occurred.emit("Failed to initialize hand detection (MediaPipe).")
+                self._hands = None
 
-        return annotated, gesture, confidence, landmarks
+        self.status_message.emit("Camera worker started")
 
-    def _classify_gesture(self, landmarks, w, h):
-        """Classify static gestures and detect swipes."""
-        if not landmarks:
-            return Gesture.NONE.value, 0.0
+        while self._running:
+            try:
+                self._loop_once()
+            except Exception:
+                logger.exception("Unhandled error in capture loop; continuing")
+                self.error_occurred.emit("Unexpected error in gesture loop (see log). Continuing.")
+                time.sleep(0.05)
 
-        tips = [4, 8, 12, 16, 20]
-        tip_pos = [(landmarks[i][0], landmarks[i][1]) for i in tips]
+        self._cleanup()
+        self.finished.emit()
 
-        pip_pos = [(landmarks[i][0], landmarks[i][1]) for i in [2,6,10,14,18]]
-        extended = []
-        for i in range(5):
-            extended.append(tip_pos[i][1] < pip_pos[i][1])
-
-        thumb_tip = landmarks[4]
-        index_mcp = landmarks[5]
-        thumb_extended = abs(thumb_tip[0] - index_mcp[0]) > 0.05 
-
-        confidence = 0.9
-        gesture = Gesture.NONE.value
-
-        if all(extended) and thumb_extended:
-            gesture = Gesture.OPEN_PALM.value
-        elif not any(extended) and not thumb_extended:
-            gesture = Gesture.FIST.value
-        elif extended[0] and not any(extended[1:]) and thumb_extended:
-            gesture = Gesture.THUMBS_UP.value
-        elif extended[0] and extended[1] and not any(extended[2:]) and thumb_extended:
-            gesture = Gesture.VICTORY.value
-        elif extended[1] and not any(extended[0]) and not any(extended[2:]):
-            gesture = Gesture.POINT.value
-        elif thumb_extended and extended[1] and not any(extended[2:]) and not extended[0]:
-            thumb_tip = landmarks[4]
-            index_tip = landmarks[8]
-            dist = ((thumb_tip[0]-index_tip[0])**2 + (thumb_tip[1]-index_tip[1])**2)**0.5
-            if dist < 0.03:
-                gesture = Gesture.OK.value
-
-        wrist = landmarks[0]
-        middle_mcp = landmarks[9]
-        center = ((wrist[0]+middle_mcp[0])/2, (wrist[1]+middle_mcp[1])/2)
-
-        self.hand_centers.append(center)
-        if len(self.hand_centers) > self.swipe_buffer:
-            self.hand_centers.pop(0)
-
-        if len(self.hand_centers) >= self.swipe_buffer:
-            start = self.hand_centers[0]
-            end = self.hand_centers[-1]
-            dx = end[0] - start[0]
-            dy = end[1] - start[1]
-            if abs(dx) > 0.05 or abs(dy) > 0.05:
-                if abs(dx) > abs(dy):
-                    gesture = Gesture.SWIPE_RIGHT.value if dx > 0 else Gesture.SWIPE_LEFT.value
-                else:
-                    gesture = Gesture.SWIPE_DOWN.value if dy > 0 else Gesture.SWIPE_UP.value
-                self.hand_centers.clear()
-
-        return gesture, confidence
-
-    def _handle_gesture(self, gesture_name, landmarks, sensitivity, volume_step):
-        """Handle action for a detected gesture (with cooldown)."""
-        import time
-        now = time.time() * 1000
-
-        mapping = db.get_mapping(gesture_name)
-        if not mapping or not mapping['enabled']:
-            return
-        cooldown = mapping['cooldown']
-        if self.cooldown_until and now < self.cooldown_until:
-            return
-
-        action_type = mapping['action_type']
-        action_value = mapping['action_value']
-
-        if action_type == 'cursor':
-            self._handle_cursor(landmarks, sensitivity)
-            return
-
-        success = self._execute_action(action_type, action_value, volume_step)
-        self.cooldown_until = now + cooldown
-
-        db.add_history(gesture_name, f"{action_type}:{action_value}", 1 if success else 0)
-        self.action_executed.emit(f"{gesture_name} -> {action_type}", "Success" if success else "Failed")
-
-    def _handle_cursor(self, landmarks, sensitivity):
-        """Move cursor using index finger tip."""
-        if not landmarks:
-            return
-        index_tip = landmarks[8]
-        x = index_tip[0]
-        y = index_tip[1]
-
-        screen_w, screen_h = pyautogui.size()
-        target_x = x * screen_w
-        target_y = y * screen_h
-
-        if self.smooth_x is None:
-            self.smooth_x = target_x
-            self.smooth_y = target_y
-        else:
-            alpha = self.smoothing_factor
-            self.smooth_x = alpha * self.smooth_x + (1 - alpha) * target_x
-            self.smooth_y = alpha * self.smooth_y + (1 - alpha) * target_y
-
-        dx = (self.smooth_x - self.smooth_x_prev) * sensitivity if hasattr(self, 'smooth_x_prev') else 0
-        dy = (self.smooth_y - self.smooth_y_prev) * sensitivity if hasattr(self, 'smooth_y_prev') else 0
-        if hasattr(self, 'smooth_x_prev'):
-            new_x = self.smooth_x_prev + dx
-            new_y = self.smooth_y_prev + dy
-            new_x = max(0, min(screen_w, new_x))
-            new_y = max(0, min(screen_h, new_y))
-            pyautogui.moveTo(new_x, new_y)
-            self.smooth_x = new_x
-            self.smooth_y = new_y
-        else:
-            pyautogui.moveTo(self.smooth_x, self.smooth_y)
-
-        self.smooth_x_prev = self.smooth_x
-        self.smooth_y_prev = self.smooth_y
-
-    def _execute_action(self, action_type, action_value, volume_step):
-        """Execute the action and return success boolean."""
+    def _open_camera(self):
+        self._cap = cv2.VideoCapture(self._camera_index)
+        if not self._cap.isOpened():
+            raise RuntimeError(f"Camera index {self._camera_index} could not be opened")
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._capture_w)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._capture_h)
         try:
-            if action_type == 'media':
-                if action_value == 'play_pause':
-                    pyautogui.press('playpause')
-                elif action_value == 'stop':
-                    pyautogui.press('stop')
-                return True
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            logger.debug("Backend does not support CAP_PROP_BUFFERSIZE", exc_info=True)
 
-            elif action_type == 'volume':
-                if self.volume_interface:
-                    current = self.volume_interface.GetMasterVolumeLevelScalar()
-                    if action_value == 'up':
-                        new_vol = min(1.0, current + volume_step/100.0)
-                    else:
-                        new_vol = max(0.0, current - volume_step/100.0)
-                    self.volume_interface.SetMasterVolumeLevelScalar(new_vol, None)
-                else:
-                    if action_value == 'up':
-                        pyautogui.press('volumeup')
-                    else:
-                        pyautogui.press('volumedown')
-                return True
+    def _cleanup(self):
+        try:
+            if self._cap is not None:
+                self._cap.release()
+        except Exception:
+            logger.exception("Error releasing camera")
+        try:
+            if self._hands is not None:
+                self._hands.close()
+        except Exception:
+            logger.exception("Error closing MediaPipe Hands")
+        self.status_message.emit("Camera worker stopped")
 
-            elif action_type == 'browser':
-                webbrowser.open('https://www.google.com')
-                return True
+    def _loop_once(self):
+        if self._cap is None or not self._cap.isOpened():
+            self.error_occurred.emit("Camera is not available.")
+            self._running = False
+            return
 
-            elif action_type == 'app':
-                app = db.get_app_by_gesture(gesture_name)
-                if action_value and os.path.exists(action_value):
-                    subprocess.Popen([action_value], shell=True)
-                    return True
-                else:
-                    logger.warning("App path not found or not configured")
-                    return False
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            # Transient camera glitch -- don't crash, just skip this tick.
+            time.sleep(0.02)
+            return
 
-            elif action_type == 'screenshot':
-                screenshot = pyautogui.screenshot()
-                folder = db.get_setting('screenshot_folder')
-                if folder:
-                    folder = os.path.expanduser(folder)
-                    os.makedirs(folder, exist_ok=True)
-                else:
-                    folder = os.path.expanduser('~/Pictures')
-                timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                filename = f"Screenshot_{timestamp}.png"
-                filepath = os.path.join(folder, filename)
-                screenshot.save(filepath)
-                self.status_message.emit(f"Screenshot saved: {filepath}")
-                return True
+        if self._mirror_preview:
+            frame = cv2.flip(frame, 1)
+        self.frame_ready.emit(frame)
 
-            return False
-        except Exception as e:
-            logger.error(f"Action execution failed: {e}")
-            return False
+        self._frame_count += 1
+        if not self._in_mouse_mode and self._frame_count % self._process_every_n != 0:
+            return
+
+        if self._hands is None:
+            return
+
+        try:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
+            results = self._hands.process(rgb)
+        except Exception:
+            logger.exception("MediaPipe processing failed for this frame")
+            return
+
+        now = time.monotonic()
+
+        if not results.multi_hand_landmarks:
+            self._on_no_hand(now)
+            return
+
+        landmarks = results.multi_hand_landmarks[0].landmark
+        swipe = self._detect_swipe(landmarks, now)
+        if swipe is not None:
+            self._reset_static_hold(now, released=True)
+            self.gesture_detected.emit(swipe.value)
+            self._maybe_fire(swipe, now, is_swipe=True)
+            return
+
+        gesture = self._classify_gesture(landmarks)
+        self.gesture_detected.emit(gesture.value)
+
+        mapped_action = self._mappings.get(gesture.value, {}).get("action")
+        if mapped_action == ActionType.MOUSE_MODE.value:
+            self._in_mouse_mode = True
+            self._handle_mouse_mode(landmarks)
+            # Being in mouse mode shouldn't leave a stale hold timer for
+            # a different gesture running.
+            self._reset_static_hold(now, released=True, raw=gesture)
+            return
+        else:
+            if self._in_mouse_mode:
+                self._in_mouse_mode = False
+                self._mouse_smoothed_x = None  # left mouse mode, reset smoothing baseline
+                self._mouse_smoothed_y = None
+
+        self._handle_gesture(gesture, now)
+
+    def _on_no_hand(self, now: float):
+        self.gesture_detected.emit(Gesture.NONE.value)
+        self._swipe_history.clear()
+        self._in_mouse_mode = False
+        self._mouse_smoothed_x = None
+        self._mouse_smoothed_y = None
+        self._reset_static_hold(now, released=True, raw=Gesture.NONE)
+
+    @staticmethod
+    def _dist(a, b) -> float:
+        return math.hypot(a.x - b.x, a.y - b.y)
+
+    def _fingers_extended(self, landmarks) -> list[bool]:
+        """Distance-based extension test: a finger is "extended" when its
+        tip is meaningfully farther from the wrist than its pip/ip joint.
+        This is robust to hand rotation/orientation, unlike a plain
+        y-coordinate comparison."""
+        wrist = landmarks[_WRIST]
+        extended = []
+        for name in ("thumb", "index", "middle", "ring", "pinky"):
+            tip_i, pip_i, _mcp_i = _FINGER_JOINTS[name]
+            tip = landmarks[tip_i]
+            pip = landmarks[pip_i]
+            dist_tip = self._dist(tip, wrist)
+            dist_pip = self._dist(pip, wrist)
+            margin = 1.05 if name == "thumb" else 1.1
+            extended.append(dist_tip > dist_pip * margin)
+        return extended
+
+    def _classify_gesture(self, landmarks) -> Gesture:
+        try:
+            extended = self._fingers_extended(landmarks) 
+
+            thumb_tip = landmarks[_THUMB_TIP]
+            index_tip = landmarks[_INDEX_TIP]
+            pinch_dist = self._dist(thumb_tip, index_tip)
+            if pinch_dist < PINCH_DISTANCE_THRESHOLD:
+                return Gesture.PINCH
+
+            if all(extended):
+                return Gesture.OPEN_PALM
+
+            if not any(extended):
+                return Gesture.FIST
+            if extended[1] and not extended[0] and not any(extended[2:]):
+                return Gesture.POINTING
+
+            if extended[1] and extended[2] and not extended[0] and not any(extended[3:]):
+                return Gesture.PEACE
+
+            if (extended[1] and extended[2] and extended[3]
+                    and not extended[0] and not extended[4]):
+                return Gesture.THREE_FINGERS
+
+            if extended[0] and not any(extended[1:]):
+                wrist = landmarks[_WRIST]
+                # Image y grows downward: a smaller y means "higher" on screen.
+                if thumb_tip.y < wrist.y - 0.05:
+                    return Gesture.THUMBS_UP
+                if thumb_tip.y > wrist.y + 0.05:
+                    return Gesture.THUMBS_DOWN
+
+            return Gesture.NONE
+        except (IndexError, AttributeError, TypeError):
+            logger.exception("Gesture classification failed for this frame")
+            return Gesture.NONE
+
+    def _hand_center(self, landmarks) -> tuple[float, float]:
+        wrist = landmarks[_WRIST]
+        middle_mcp = landmarks[_FINGER_JOINTS["middle"][2]]
+        return ((wrist.x + middle_mcp.x) / 2.0, (wrist.y + middle_mcp.y) / 2.0)
+
+    def _detect_swipe(self, landmarks, now: float) -> Optional[Gesture]:
+        if now < self._swipe_cooldown_until:
+            cx, cy = self._hand_center(landmarks)
+            self._swipe_history.append(_SwipeSample(now, cx, cy))
+            return None
+
+        cx, cy = self._hand_center(landmarks)
+        self._swipe_history.append(_SwipeSample(now, cx, cy))
+
+        window_s = self._swipe_window_ms / 1000.0
+        while self._swipe_history and (now - self._swipe_history[0].t) > window_s:
+            self._swipe_history.popleft()
+
+        if len(self._swipe_history) < 3:
+            return None
+
+        start = self._swipe_history[0]
+        dx = cx - start.x
+        dy = cy - start.y
+
+        if abs(dx) < self._swipe_threshold and abs(dy) < self._swipe_threshold:
+            return None
+
+        if abs(dx) >= abs(dy):
+            gesture = Gesture.SWIPE_RIGHT if dx > 0 else Gesture.SWIPE_LEFT
+        else:
+            gesture = Gesture.SWIPE_DOWN if dy > 0 else Gesture.SWIPE_UP
+
+        self._swipe_history.clear()
+        self._swipe_cooldown_until = now + (self._swipe_cooldown_ms / 1000.0)
+        return gesture
+
+    def _reset_static_hold(self, now: float, released: bool, raw: Gesture = Gesture.NONE):
+        self._state.current_raw = raw
+        self._state.hold_start_ts = now
+        self._state.triggered_since_hold = False
+        self._state.released = released or (raw == Gesture.NONE)
+
+    def _handle_gesture(self, gesture: Gesture, now: float):
+        state = self._state
+
+        if gesture != state.current_raw:
+            # New raw gesture -> reset the hold timer, per requirement 3.
+            was_none = state.current_raw == Gesture.NONE
+            state.current_raw = gesture
+            state.hold_start_ts = now
+            state.triggered_since_hold = False
+            if gesture == Gesture.NONE:
+                state.released = True
+           
+            return
+
+        if gesture == Gesture.NONE:
+            state.released = True
+            return
+
+        if state.triggered_since_hold:
+            return  # already fired for this continuous hold; wait for release
+
+        if not state.released:
+            return  # gesture hasn't been released since its last trigger
+
+        held_ms = (now - state.hold_start_ts) * 1000.0
+        if held_ms < self._hold_time_ms:
+            return
+
+        self._maybe_fire(gesture, now, is_swipe=False)
+        state.triggered_since_hold = True
+        state.released = False
+
+    def _maybe_fire(self, gesture: Gesture, now: float, is_swipe: bool):
+        last_ts = self._state.last_trigger_ts.get(gesture.value, 0.0)
+        cooldown_s = (self._swipe_cooldown_ms if is_swipe else self._gesture_cooldown_ms) / 1000.0
+        if (now - last_ts) < cooldown_s:
+            return
+
+        self._state.last_trigger_ts[gesture.value] = now
+        mapping = self._mappings.get(gesture.value)
+        if not mapping:
+            return
+        action = mapping.get("action", ActionType.NONE.value)
+        if action in (ActionType.NONE.value, ActionType.MOUSE_MODE.value):
+            return
+
+        self._execute_action(gesture, action, mapping.get("custom_app_path"))
+    def _handle_mouse_mode(self, landmarks):
+        try:
+            index_tip = landmarks[_INDEX_TIP]
+            raw_x, raw_y = index_tip.x, index_tip.y
+
+            margin = min(
+                MOUSE_ACTIVE_MARGIN_MAX,
+                max(MOUSE_ACTIVE_MARGIN_MIN, 0.4 / max(self._mouse_sensitivity, 0.01)),
+            )
+            span = 1.0 - 2 * margin
+            target_x = min(1.0, max(0.0, (raw_x - margin) / span))
+            target_y = min(1.0, max(0.0, (raw_y - margin) / span))
+
+            if self._mouse_smoothed_x is None:
+                # Snap straight to the target on the first frame of a new
+                # mouse-mode session instead of easing in from a stale
+                # position -- avoids a visible slide-in.
+                self._mouse_smoothed_x = target_x
+                self._mouse_smoothed_y = target_y
+            else:
+                alpha = self._mouse_smoothing_alpha
+                prev_x, prev_y = self._mouse_smoothed_x, self._mouse_smoothed_y
+                self._mouse_smoothed_x = alpha * target_x + (1 - alpha) * prev_x
+                self._mouse_smoothed_y = alpha * target_y + (1 - alpha) * prev_y
+
+                if (abs(self._mouse_smoothed_x - prev_x) < MOUSE_DEAD_ZONE
+                        and abs(self._mouse_smoothed_y - prev_y) < MOUSE_DEAD_ZONE):
+                    return  # movement too small to bother nudging the OS cursor
+
+            screen_x = self._mouse_smoothed_x * self._screen_w
+            screen_y = self._mouse_smoothed_y * self._screen_h
+            pyautogui.moveTo(screen_x, screen_y, duration=0)
+        except Exception:
+            logger.exception("Mouse mode update failed")
+
+    def _execute_action(self, gesture: Gesture, action: str, custom_app_path: Optional[str]):
+        try:
+            if action == ActionType.VOLUME_UP.value:
+                self._press_volume_keys("volumeup")
+            elif action == ActionType.VOLUME_DOWN.value:
+                self._press_volume_keys("volumedown")
+            elif action == ActionType.MUTE.value:
+                pyautogui.press("volumemute")
+            elif action == ActionType.PLAY_PAUSE.value:
+                pyautogui.press("playpause")
+            elif action == ActionType.NEXT_TRACK.value:
+                pyautogui.press("nexttrack")
+            elif action == ActionType.PREV_TRACK.value:
+                pyautogui.press("prevtrack")
+            elif action == ActionType.LEFT_CLICK.value:
+                pyautogui.click(button="left")
+            elif action == ActionType.RIGHT_CLICK.value:
+                pyautogui.click(button="right")
+            elif action == ActionType.DOUBLE_CLICK.value:
+                pyautogui.doubleClick()
+            elif action == ActionType.SCREENSHOT.value:
+                self._take_screenshot()
+            elif action == ActionType.OPEN_BROWSER.value:
+                import webbrowser
+                webbrowser.open("https://www.google.com")
+            elif action == ActionType.CUSTOM_APP.value:
+                self._launch_custom_app(custom_app_path)
+            else:
+                logger.warning("Unknown action '%s' for gesture '%s'", action, gesture.value)
+                return
+
+            self.action_triggered.emit(gesture.value, action)
+            try:
+                database.add_history(gesture.value, action)
+            except Exception:
+                logger.exception("Failed to log history entry")
+
+        except Exception:
+            logger.exception("Failed to execute action '%s' for gesture '%s'", action, gesture.value)
+            self.error_occurred.emit(f"Failed to execute action: {action}")
+
+    def _press_volume_keys(self, key: str):
+        for _ in range(VOLUME_STEPS):
+            try:
+                pyautogui.press(key)
+            except Exception:
+                logger.exception("pyautogui.press('%s') failed", key)
+                break
+            time.sleep(VOLUME_KEY_DELAY_S)
+
+    def _take_screenshot(self):
+        import os
+        from datetime import datetime as _dt
+
+        try:
+            screenshots_dir = os.path.join(os.path.expanduser("~"), "GestureControlScreenshots")
+            os.makedirs(screenshots_dir, exist_ok=True)
+            filename = f"screenshot_{_dt.now().strftime('%Y%m%d_%H%M%S')}.png"
+            path = os.path.join(screenshots_dir, filename)
+            img = pyautogui.screenshot()
+            img.save(path)
+            self.status_message.emit(f"Screenshot saved to {path}")
+        except Exception:
+            logger.exception("Screenshot failed")
+            self.error_occurred.emit("Failed to take screenshot.")
+
+    def _launch_custom_app(self, path: Optional[str]):
+        if not path:
+            logger.warning("Custom app action fired with no configured path")
+            self.error_occurred.emit("No custom application path configured for this gesture.")
+            return
+        try:
+            import subprocess
+            subprocess.Popen([path], shell=False)
+        except Exception:
+            logger.exception("Failed to launch custom app: %s", path)
+            self.error_occurred.emit(f"Failed to launch application: {path}")
