@@ -1,28 +1,39 @@
-import sys
 import logging
+import sys
+
 from PyQt6.QtWidgets import QApplication
-from database import init_db
+
 from main_window import MainWindow
 
-def setup_logging():
-    import os
-    os.makedirs('logs', exist_ok=True)
+
+def configure_logging():
     logging.basicConfig(
         level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
-            logging.FileHandler('logs/application.log'),
-            logging.StreamHandler()
-        ]
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler("gesture_control.log", encoding="utf-8"),
+        ],
     )
 
+
 def main():
-    setup_logging()
-    init_db()
+    configure_logging()
+    logger = logging.getLogger(__name__)
+    logger.info("Starting Gesture Control application")
+
     app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
+    app.setApplicationName("Gesture Control")
+
+    try:
+        window = MainWindow()
+        window.show()
+    except Exception:
+        logger.exception("Fatal error while starting the application")
+        raise
+
     sys.exit(app.exec())
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
