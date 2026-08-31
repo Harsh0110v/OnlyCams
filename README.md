@@ -4,6 +4,10 @@ This is a desktop application that uses user's laptop camera to recognize hand g
 map them to system functions: mouse control, media control, volume control, taking
 screenshots, opening a browser, or launching any suggested application.
 
+**DEMO LINKS**--
+https://drive.google.com/file/d/1xMYl7kO67Uef4o2NJNZ1kXQ1irIgghk_/view?usp=sharing
+https://www.youtube.com/watch?v=WnBLphIQviE
+
 Built with technologies, like: PyQt6, OpenCV, MediaPipe Hands, PyAutoGUI, and SQLite.
 
 ---
